@@ -38,6 +38,7 @@ submitted commit never changes).
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 import sys
@@ -78,14 +79,37 @@ def api(base: str, key: str, path: str, payload: dict | None = None) -> dict:
     return json.loads(out.stdout)
 
 
+MIN_CLOSES = 28  # score() reads values[-27]; fewer bars = no real momentum
+
+
+def clean_closes(rows: object) -> list[float]:
+    """Keep only usable closes; Yahoo pads gaps with None and can return
+    an empty/null series, which used to crash later as a bare IndexError
+    on values[-1] and take the whole hourly run down with it."""
+    values = []
+    for c in rows or []:
+        if c is None:
+            continue
+        value = float(c)
+        if math.isfinite(value) and value > 0:
+            values.append(value)
+    if len(values) < MIN_CLOSES:
+        raise ValueError(
+            f"only {len(values)} usable closes (need >= {MIN_CLOSES})")
+    return values
+
+
 def closes(symbol: str) -> list[float]:
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
            "?range=5d&interval=15m")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
         doc = json.loads(resp.read().decode())
-    rows = doc["chart"]["result"][0]["indicators"]["quote"][0]["close"]
-    return [float(c) for c in rows if c]
+    result = (doc.get("chart") or {}).get("result") or []
+    if not result:
+        raise ValueError(f"{symbol}: Yahoo returned no chart result")
+    rows = result[0]["indicators"]["quote"][0]["close"]
+    return clean_closes(rows)
 
 
 def ema(values: list[float], period: int) -> float:
@@ -111,7 +135,7 @@ def load_state() -> dict:
 
 def place(base: str, key: str, commit8: str, state: dict,
           symbol: str, side: str, usd: float, price: float,
-          held_qty: float) -> dict:
+          held_qty: float, sell_qty: float | None = None) -> dict:
     state["counter"] += 1
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
     STATE_PATH.write_text(json.dumps(state))
@@ -126,7 +150,8 @@ def place(base: str, key: str, commit8: str, state: dict,
     if side == "buy":
         payload["notional"] = f"{usd:.2f}"
     else:
-        qty = min(held_qty, usd / price)
+        qty = min(held_qty, sell_qty) if sell_qty is not None \
+            else min(held_qty, usd / price)
         payload["qty"] = f"{qty:.6f}".rstrip("0").rstrip(".")
     return api(base, key, "/v1/orders", payload)
 
@@ -158,13 +183,20 @@ def main() -> int:
 
     prices, scores = {}, {}
     for symbol in RISK_BUDGET:
-        values = closes(symbol)
+        try:
+            values = closes(symbol)
+        except Exception as exc:  # one bad feed must not kill the run
+            print(f"{symbol} price fetch failed ({exc}); "
+                  f"{'flatten will sell held qty directly' if flatten else 'skipped this run'}")
+            continue
         prices[symbol] = values[-1]
         scores[symbol] = score(values)
         print(f"{symbol} price={prices[symbol]:.2f} score={scores[symbol]:.5f}")
 
     targets = {}
     for symbol, budget in RISK_BUDGET.items():
+        if symbol not in prices:
+            continue
         full = min(MAX_SINGLE, MAX_GROSS * budget) * equity
         if flatten or scores[symbol] <= -0.01:
             targets[symbol] = 0.0
@@ -175,7 +207,21 @@ def main() -> int:
             targets[symbol] = full * CORE.get(symbol, 0.0)
 
     orders = 0
+    if flatten:  # no price needed to exit: sell the full held qty
+        for symbol in RISK_BUDGET:
+            if symbol in prices:
+                continue
+            held_qty = position_qty(positions, symbol)
+            if held_qty > 0:
+                result = place(base, key, commit8, state, symbol, "sell",
+                               0.0, 0.0, held_qty, sell_qty=held_qty)
+                order = result.get("order", result)
+                print(f"  flatten sell {symbol} qty={held_qty} (no price) "
+                      f"status={order.get('status')} code={result.get('code')}")
+                orders += 1
     for symbol in RISK_BUDGET:
+        if symbol not in prices:
+            continue
         held_qty = position_qty(positions, symbol)
         held_usd = held_qty * prices[symbol]
         diff = targets[symbol] - held_usd
